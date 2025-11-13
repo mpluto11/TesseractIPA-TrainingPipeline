@@ -1,0 +1,314 @@
+
+def render_multiword_with_baseline(words, font_path, font_size, output_dir, image_id):
+    """Skia-based GPU renderer using Paragraph API for proper HarfBuzz shaping.
+    
+    Uses CPU raster surface (fast with multiprocessing parallelism).
+    Maintains baseline anchoring and BOX-compatible coordinate system.
+    """
+    # Import skia locally for ProcessPoolExecutor worker compatibility
+    try:
+        import skia
+    except ImportError:
+        return {
+            'success': False,
+            'output_path': None,
+            'img_width': 0,
+            'img_height': 0,
+            'baseline_y': 0,
+            'word_positions': [],
+            'error': 'Skia not available in worker process'
+        }
+    
+    # ProcessPoolExecutor compatibility: Load config if globals not initialized
+    global FONT_SIZE, CELL_PADDING, PADDING_X, PADDING_Y
+    if FONT_SIZE is None or CELL_PADDING is None:
+        inject_all_config_as_globals()
+    
+    result = {
+        'success': False,
+        'output_path': None,
+        'img_width': 0,
+        'img_height': 0,
+        'baseline_y': 0,
+        'word_positions': [],
+        'error': None
+    }
+    
+    try:
+        # Local variables from globals (for ProcessPoolExecutor compatibility)
+        cell_padding = CELL_PADDING
+        padding_x = PADDING_X
+        padding_y = PADDING_Y
+        
+        # 1. Load font and create typeface
+        with open(font_path, 'rb') as f:
+            font_data = f.read()
+        data = skia.Data.MakeWithCopy(font_data)
+        typeface = skia.Typeface.MakeFromData(data)
+        
+        # 2. Create font collection for paragraph shaping
+        font_collection = skia.textlayout.FontCollection()
+        font_collection.setDefaultFontManager(skia.FontMgr())
+        
+        # 3. Measure all words using Paragraph API (proper HarfBuzz shaping)
+        max_ascent = 0  # Distance above baseline
+        max_descent = 0  # Distance below baseline
+        word_measurements = []
+        
+        for word in words:
+            # Create paragraph to get shaped metrics
+            text_style = skia.textlayout.TextStyle()
+            text_style.setFontSize(font_size)
+            text_style.setFontFamilies([typeface.getFamilyName()])
+            text_style.setColor(skia.ColorBLACK)  # CRITICAL: Make text visible
+            
+            para_style = skia.textlayout.ParagraphStyle()
+            para_style.setTextStyle(text_style)
+            
+            builder = skia.textlayout.ParagraphBuilder.make(
+                para_style, font_collection, skia.Unicodes.ICU.Make()
+            )
+            builder.addText(word)
+            para = builder.Build()
+            para.layout(10000.0)  # Large width to prevent wrapping
+            
+            # Get shaped dimensions
+            width = para.MaxIntrinsicWidth
+            baseline = para.AlphabeticBaseline
+            
+            # Measure actual ink bounds including diacritics by rendering to temporary surface
+            # This captures precise bounds of all glyphs including stacked diacritics
+            # Strategy: Render with baseline at a known position, measure pixels above/below
+            temp_height = 400  # Large buffer for extreme diacritic stacks
+            temp_width = int(width) + 40
+            temp_baseline_y = 200  # Baseline at middle of canvas, plenty of space above/below
+            
+            temp_surface = skia.Surface.MakeRaster(
+                skia.ImageInfo.Make(
+                    temp_width, temp_height,
+                    skia.ColorType.kGray_8_ColorType,
+                    skia.AlphaType.kOpaque_AlphaType
+                )
+            )
+            temp_canvas = temp_surface.getCanvas()
+            temp_canvas.clear(skia.ColorWHITE)
+            
+            # Render with baseline at temp_baseline_y
+            # para.paint wants top-left position, so subtract the paragraph's internal baseline offset
+            para_y = temp_baseline_y - baseline
+            para.paint(temp_canvas, 20.0, para_y)
+            
+            # Get pixel data and find actual ink bounds
+            img_snapshot = temp_surface.makeImageSnapshot()
+            img_array = np.array(img_snapshot, copy=False)
+            
+            # Find all text pixels (anything darker than 250)
+            text_rows, text_cols = np.where(img_array < 250)
+            
+            if len(text_rows) > 0:
+                # Find actual bounds
+                actual_y_min = text_rows.min()
+                actual_y_max = text_rows.max()
+                
+                # Calculate ascent (above baseline) and descent (below baseline)
+                ascent = temp_baseline_y - actual_y_min
+                descent = actual_y_max - temp_baseline_y
+                
+                # Add safety margin for edge cases (5% of measured bounds, minimum 3px)
+                safety_margin_top = max(int(ascent * 0.05), 3)
+                safety_margin_bottom = max(int(descent * 0.05), 3)
+                ascent += safety_margin_top
+                descent += safety_margin_bottom
+            else:
+                # Fallback to paragraph height if no pixels found (shouldn't happen)
+                ascent = baseline + 10
+                descent = (para.Height - baseline) + 10
+            
+            word_measurements.append({
+                'word': word,
+                'width': width,
+                'ascent': ascent,
+                'descent': descent,
+                'baseline': baseline,  # Paragraph's internal baseline metric
+                'paragraph': para  # Cache for rendering
+            })
+            
+            
+            max_ascent = max(max_ascent, ascent)
+            max_descent = max(max_descent, descent)
+        
+        # 4. Calculate uniform cell height with symmetric padding (matches PIL approach)  # Distance above baseline
+                descent = actual_y_max  # Distance below baseline
+                
+                # Add safety margin for extreme cases (10% of measured bounds, minimum 5px)
+                safety_margin_top = max(int(ascent * 0.1), 5)
+                safety_margin_bottom = max(int(descent * 0.1), 5)
+                ascent += safety_margin_top
+                descent += safety_margin_bottom
+            else:
+                # Fallback to paragraph height if no pixels found (shouldn't happen)
+                ascent = baseline + 20  # Add safety margin
+                descent = (para.Height - baseline) + 20
+            
+            word_measurements.append({
+                'word': word,
+                'width': width,
+                'ascent': ascent,
+                'descent': descent,
+                'baseline': baseline,  # Paragraph's internal baseline metric
+                'paragraph': para  # Cache for rendering
+            })
+            
+            max_ascent = max(max_ascent, ascent)
+            max_descent = max(max_descent, descent)
+        
+        # 4. Calculate uniform cell height with symmetric padding (matches PIL approach)
+        min_cell_height = int(font_size * 1.5)
+        
+        # Split cell_padding symmetrically above and below baseline
+        padding_top = cell_padding // 2
+        padding_bottom = cell_padding // 2
+        
+        # Cell height includes actual ascent/descent plus padding
+        cell_content_height = (max_ascent + padding_top) + (max_descent + padding_bottom)
+        cell_height = max(cell_content_height, min_cell_height)
+        
+        # Baseline position from cell top
+        cell_baseline_y = max_ascent + padding_top
+        
+        # 5. Calculate cell widths
+        word_spacing = int(font_size * 0.4)
+        min_cell_width = int(font_size * 1.2)
+        
+        cell_widths = []
+        for measurement in word_measurements:
+            cell_width = max(measurement['width'] + (2 * cell_padding), min_cell_width)
+            cell_widths.append(int(cell_width))
+        
+        # 6. Calculate image dimensions (vertical stacking when WORDS_PER_LINE = 1)
+        if WORDS_PER_LINE == 1:
+            # Vertical layout: max width, sum of heights
+            total_width = int((2 * padding_x) + max(cell_widths))
+            total_height = int((2 * padding_y) + (len(words) * cell_height) + (word_spacing * (len(words) - 1)))
+        else:
+            # Horizontal layout: sum of widths, single height
+            total_width = int((2 * padding_x) + sum(cell_widths) + (word_spacing * (len(words) - 1)))
+            total_height = int((2 * padding_y) + cell_height)
+        baseline_y = int(padding_y + cell_baseline_y)
+        
+        # 7. Create CPU raster surface
+        image_info = skia.ImageInfo.Make(
+            total_width, 
+            total_height,
+            skia.ColorType.kGray_8_ColorType,  # Grayscale to match PIL
+            skia.AlphaType.kOpaque_AlphaType
+        )
+        surface = skia.Surface.MakeRaster(image_info)
+        
+        if surface is None:
+            raise RuntimeError("Failed to create raster surface")
+        
+        canvas = surface.getCanvas()
+        canvas.clear(skia.ColorWHITE)
+        
+        # 8. Render each word using cached paragraphs
+        if WORDS_PER_LINE == 1:
+            # Vertical stacking: fixed x, varying y
+            y_offset = padding_y
+            word_positions = []
+            
+            for measurement, cell_width in zip(word_measurements, cell_widths):
+                word = measurement['word']
+                word_width = measurement['width']
+                para = measurement['paragraph']
+                para_baseline = measurement['baseline']
+                
+                cell_x_start = padding_x
+                cell_x_end = padding_x + max(cell_widths)
+                cell_y_start = y_offset
+                cell_y_end = y_offset + cell_height
+                
+                # Center word horizontally in cell
+                word_x = cell_x_start + (max(cell_widths) - word_width) // 2
+                current_baseline_y = y_offset + cell_baseline_y
+                
+                # Position paragraph: we want baseline at current_baseline_y
+                # Since para.paint takes top-left position and baseline is para_baseline down from top,
+                # we need to position para at (current_baseline_y - para_baseline)
+                para_y = current_baseline_y - para_baseline
+                
+                para.paint(canvas, float(word_x), float(para_y))
+                
+                word_positions.append({
+                    'word': word,
+                    'x_start': int(word_x),
+                    'x_end': int(word_x + word_width),
+                    'y_baseline': int(current_baseline_y),
+                    'cell_x_start': cell_x_start,
+                    'cell_x_end': cell_x_end,
+                    'cell_y_start': cell_y_start,
+                    'cell_y_end': cell_y_end
+                })
+                
+                y_offset += cell_height + word_spacing
+        else:
+            # Horizontal layout: varying x, fixed y
+            x_offset = padding_x
+            word_positions = []
+            
+            for measurement, cell_width in zip(word_measurements, cell_widths):
+                word = measurement['word']
+                word_width = measurement['width']
+                para = measurement['paragraph']
+                para_baseline = measurement['baseline']
+                
+                cell_x_start = x_offset
+                cell_x_end = x_offset + cell_width
+                cell_y_start = padding_y
+                cell_y_end = padding_y + cell_height
+                
+                # Center word horizontally in cell
+                word_x = cell_x_start + (cell_width - word_width) // 2
+                
+                # Position paragraph with symmetric padding distribution
+                para_y = padding_y + cell_baseline_y - para_baseline
+                
+                para.paint(canvas, float(word_x), float(para_y))
+                
+                word_positions.append({
+                    'word': word,
+                    'x_start': int(word_x),
+                    'x_end': int(word_x + word_width),
+                    'y_baseline': baseline_y,
+                    'cell_x_start': cell_x_start,
+                    'cell_x_end': cell_x_end,
+                    'cell_y_start': cell_y_start,
+                    'cell_y_end': cell_y_end
+                })
+                
+                x_offset += cell_width + word_spacing
+        
+        # 9. Export to PNG (direct bytes, no PIL conversion)
+        output_path = os.path.join(output_dir, f"{image_id}.png")
+        image = surface.makeImageSnapshot()
+        png_data = image.encodeToData(skia.EncodedImageFormat.kPNG, 100)
+        
+        if png_data is None:
+            raise RuntimeError("Failed to encode PNG data")
+        
+        with open(output_path, 'wb') as f:
+            f.write(png_data.bytes())
+        
+        # 10. Return metadata for BOX files
+        result['success'] = True
+        result['output_path'] = output_path
+        result['img_width'] = total_width
+        result['img_height'] = total_height
+        result['baseline_y'] = baseline_y
+        result['word_positions'] = word_positions
+        
+    except Exception as e:
+        result['error'] = str(e)
+    
+    return result
+

@@ -1,0 +1,13 @@
+# IPA Language Configuration
+# Minimal configuration for IPA character recognition
+
+# Character set: Unicode IPA characters
+# No word breaking needed for IPA symbols
+
+# Enable all character types
+enable_letters true
+enable_numbers true
+enable_punctuation true
+
+# Language properties
+lang_code ipa
